@@ -24,6 +24,20 @@
 namespace Envoy {
 namespace Upstream {
 
+namespace {
+
+// Worker-local hosts are invisible to consumers of the cluster's priority set.
+bool requiresHostPublication(const envoy::config::cluster::v3::Cluster& config,
+                             const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  const bool monitors_hosts = !config.health_checks().empty() || config.has_outlier_detection();
+  const bool reports_host_stats = config.track_cluster_stats().per_endpoint_stats() ||
+                                  bootstrap.cluster_manager().has_load_stats_config();
+  return monitors_hosts || reports_host_stats ||
+         config.common_lb_config().close_connections_on_host_set_change();
+}
+
+} // namespace
+
 OriginalDstClusterHandle::~OriginalDstClusterHandle() {
   std::shared_ptr<OriginalDstCluster> cluster = std::move(cluster_);
   cluster_.reset();
@@ -245,11 +259,7 @@ OriginalDstCluster::OriginalDstCluster(
     port_override_ = original_dst_config.upstream_port_override().value();
   }
 
-  // Only publish hosts through the priority set when a feature needs central tracking.
-  if (!config.health_checks().empty() || config.has_outlier_detection() ||
-      config.track_cluster_stats().per_endpoint_stats() ||
-      config.common_lb_config().close_connections_on_host_set_change() ||
-      context.serverFactoryContext().bootstrap().cluster_manager().has_load_stats_config()) {
+  if (requiresHostPublication(config, context.serverFactoryContext().bootstrap())) {
     host_map_ = std::make_shared<HostMultiMap>();
     cleanup_timer_ = dispatcher_.createTimer([this] { cleanup(); });
     cleanup_timer_->enableTimer(cleanup_interval_ms_);
