@@ -71,7 +71,9 @@ class OriginalDstCluster : public ClusterImplBase {
 public:
   ~OriginalDstCluster() override {
     ASSERT_IS_MAIN_OR_TEST_THREAD();
-    cleanup_timer_->disableTimer();
+    if (cleanup_timer_) {
+      cleanup_timer_->disableTimer();
+    }
   }
 
   // Upstream::Cluster
@@ -80,29 +82,17 @@ public:
   /**
    * Special Load Balancer for Original Dst Cluster.
    *
-   * Load balancer gets called with the downstream context which can be used to make sure the
-   * Original Dst cluster has a Host for the original destination. Normally load balancers can't
-   * modify clusters, but in this case we access a singleton OriginalDstCluster that we can ask to
-   * add hosts on demand. Additions are synced with all other threads so that the host set in the
-   * cluster remains (eventually) consistent. If multiple threads add a host to the same upstream
-   * address then two distinct HostSharedPtr's (with the same upstream IP address) will be added,
-   * and both of them will eventually time out.
+   * Resolves the original destination from the downstream context and creates hosts on demand.
+   * Each worker keeps its own hosts by default. Clusters that require central host tracking
+   * publish their hosts through the main thread.
    */
   class LoadBalancer : public Upstream::LoadBalancer {
   public:
-    LoadBalancer(const OriginalDstClusterHandleSharedPtr& parent, const PrioritySet& priority_set)
-        : parent_(parent), http_header_name_(parent->cluster_->httpHeaderName()),
-          metadata_key_(parent->cluster_->metadataKey()),
-          port_override_(parent->cluster_->portOverride()),
-          host_map_(parent->cluster_->getCurrentHostMap()) {
-      member_update_cb_ =
-          priority_set.addMemberUpdateCb([this](const HostVector&, const HostVector&) {
-            host_map_ = parent_->cluster_->getCurrentHostMap();
-          });
-    }
+    LoadBalancer(const OriginalDstClusterHandleSharedPtr& parent, const PrioritySet& priority_set);
 
     // Upstream::LoadBalancer
     HostSelectionResponse chooseHost(LoadBalancerContext* context) override;
+    HostVector hostsOutsidePrioritySetForDrain() const override;
     // Preconnecting is not implemented for OriginalDstCluster
     HostConstSharedPtr peekAnotherHost(LoadBalancerContext*) override { return nullptr; }
     // Pool selection not implemented for OriginalDstCluster
@@ -122,6 +112,13 @@ public:
     Network::Address::InstanceConstSharedPtr metadataOverrideHost(LoadBalancerContext* context);
 
   private:
+    struct WorkerHost {
+      HostSharedPtr host;
+      bool touched;
+    };
+
+    void sweepWorkerHosts();
+
     const OriginalDstClusterHandleSharedPtr parent_;
     // The optional original host provider that extracts the address from HTTP header map.
     const std::optional<Http::LowerCaseString>& http_header_name_;
@@ -129,6 +126,8 @@ public:
     const std::optional<uint32_t> port_override_;
     HostMultiMapConstSharedPtr host_map_;
     Common::CallbackHandlePtr member_update_cb_;
+    absl::flat_hash_map<std::string, WorkerHost> worker_hosts_;
+    Event::TimerPtr worker_cleanup_timer_;
   };
 
   const std::optional<Http::LowerCaseString>& httpHeaderName() { return http_header_name_; }
@@ -139,7 +138,7 @@ protected:
   OriginalDstCluster(
       const envoy::config::cluster::v3::Cluster& config,
       const envoy::extensions::clusters::original_dst::v3::OriginalDstCluster& original_dst_config,
-      ClusterFactoryContext& context, absl::Status& creation_status);
+      ClusterFactoryContext& context, bool worker_local_hosts, absl::Status& creation_status);
 
 private:
   friend class OriginalDstClusterFactory;
@@ -186,6 +185,8 @@ private:
   void startPreInit() override { onPreInitComplete(); }
 
   Event::Dispatcher& dispatcher_;
+  ThreadLocal::Instance& thread_local_;
+  const bool worker_local_hosts_;
   const std::chrono::milliseconds cleanup_interval_ms_;
   Event::TimerPtr cleanup_timer_;
 
