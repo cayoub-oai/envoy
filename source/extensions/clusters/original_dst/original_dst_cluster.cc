@@ -31,32 +31,11 @@ OriginalDstClusterHandle::~OriginalDstClusterHandle() {
   dispatcher.post([cluster = std::move(cluster)]() mutable { cluster.reset(); });
 }
 
-OriginalDstCluster::LoadBalancer::LoadBalancer(const OriginalDstClusterHandleSharedPtr& parent,
-                                               const PrioritySet& priority_set)
-    : parent_(parent), http_header_name_(parent->cluster_->httpHeaderName()),
-      metadata_key_(parent->cluster_->metadataKey()),
-      port_override_(parent->cluster_->portOverride()) {
-  if (parent_->cluster_->worker_local_hosts_) {
-    worker_cleanup_timer_ =
-        parent_->cluster_->thread_local_.dispatcher().createTimer([this] { sweepWorkerHosts(); });
-  } else {
-    host_map_ = parent_->cluster_->getCurrentHostMap();
-    member_update_cb_ =
-        priority_set.addMemberUpdateCb([this](const HostVector&, const HostVector&) {
-          host_map_ = parent_->cluster_->getCurrentHostMap();
-        });
-  }
-}
-
 void OriginalDstCluster::LoadBalancer::sweepWorkerHosts() {
-  for (auto it = worker_hosts_.begin(); it != worker_hosts_.end();) {
-    auto& entry = it->second;
-    if (std::exchange(entry.touched, false) || entry.host->used()) {
-      ++it;
-    } else {
-      worker_hosts_.erase(it++);
-    }
-  }
+  absl::erase_if(worker_hosts_, [](auto& entry) {
+    auto& [host, touched] = entry.second;
+    return !std::exchange(touched, false) && !host->used();
+  });
   if (!worker_hosts_.empty()) {
     worker_cleanup_timer_->enableTimer(parent_->cluster_->cleanup_interval_ms_);
   }
@@ -102,7 +81,7 @@ HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerC
       const Network::Address::Instance& dst_addr = *dst_host.get();
       // Check if a host with the destination address is already in the host set.
       const auto& key = dst_addr.asString();
-      if (worker_cleanup_timer_) {
+      if (!host_map_) {
         if (auto it = worker_hosts_.find(key); it != worker_hosts_.end()) {
           it->second.touched = true;
           return {it->second.host};
@@ -122,17 +101,16 @@ HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerC
         auto info = parent_->cluster_->info();
         HostSharedPtr host(std::shared_ptr<HostImpl>(THROW_OR_RETURN_VALUE(
             HostImpl::create(
-                info, info->name() + dst_addr.asString(), std::move(host_ip_port), nullptr, nullptr,
-                1, std::make_shared<envoy::config::core::v3::Locality>(),
+                info, info->name() + key, std::move(host_ip_port), nullptr, nullptr, 1,
+                std::make_shared<envoy::config::core::v3::Locality>(),
                 envoy::config::endpoint::v3::Endpoint::HealthCheckConfig().default_instance(), 0,
                 envoy::config::core::v3::UNKNOWN),
             std::unique_ptr<HostImpl>)));
         ENVOY_LOG(debug, "Created host {} {}.", *host, host->address()->asString());
 
-        if (worker_cleanup_timer_) {
-          const bool start_sweeping = worker_hosts_.empty();
-          worker_hosts_.emplace(key, WorkerHost{host, true});
-          if (start_sweeping) {
+        if (!host_map_) {
+          worker_hosts_.emplace(key, WorkerHost{host});
+          if (worker_hosts_.size() == 1) {
             worker_cleanup_timer_->enableTimer(parent_->cluster_->cleanup_interval_ms_);
           }
           return {host};
@@ -249,14 +227,12 @@ OriginalDstCluster::LoadBalancer::metadataOverrideHost(LoadBalancerContext* cont
 OriginalDstCluster::OriginalDstCluster(
     const envoy::config::cluster::v3::Cluster& config,
     const envoy::extensions::clusters::original_dst::v3::OriginalDstCluster& original_dst_config,
-    ClusterFactoryContext& context, bool worker_local_hosts, absl::Status& creation_status)
+    ClusterFactoryContext& context, absl::Status& creation_status)
     : ClusterImplBase(config, context, creation_status),
       dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
       thread_local_(context.serverFactoryContext().threadLocal()),
-      worker_local_hosts_(worker_local_hosts),
       cleanup_interval_ms_(
-          std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, cleanup_interval, 5000))),
-      host_map_(worker_local_hosts_ ? nullptr : std::make_shared<HostMultiMap>()) {
+          std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, cleanup_interval, 5000))) {
   if (original_dst_config.use_http_header()) {
     http_header_name_ = original_dst_config.http_header_name().empty()
                             ? Http::Headers::get().EnvoyOriginalDstHost
@@ -268,7 +244,13 @@ OriginalDstCluster::OriginalDstCluster(
   if (original_dst_config.has_upstream_port_override()) {
     port_override_ = original_dst_config.upstream_port_override().value();
   }
-  if (!worker_local_hosts_) {
+
+  // Only publish hosts through the priority set when a feature needs central tracking.
+  if (!config.health_checks().empty() || config.has_outlier_detection() ||
+      config.track_cluster_stats().per_endpoint_stats() ||
+      config.common_lb_config().close_connections_on_host_set_change() ||
+      context.serverFactoryContext().bootstrap().cluster_manager().has_load_stats_config()) {
+    host_map_ = std::make_shared<HostMultiMap>();
     cleanup_timer_ = dispatcher_.createTimer([this] { cleanup(); });
     cleanup_timer_->enableTimer(cleanup_interval_ms_);
   }
@@ -464,17 +446,9 @@ OriginalDstClusterFactory::createClusterWithConfig(
         proto_config.http_header_name()));
   }
 
-  // These features depend on hosts being registered with the cluster's priority set.
-  const auto& cluster_manager = context.serverFactoryContext().bootstrap().cluster_manager();
-  const bool worker_local_hosts =
-      cluster.health_checks().empty() && !cluster.has_outlier_detection() &&
-      !cluster.track_cluster_stats().per_endpoint_stats() &&
-      !cluster.common_lb_config().close_connections_on_host_set_change() &&
-      !cluster_manager.has_load_stats_config();
-
   absl::Status creation_status = absl::OkStatus();
   auto new_cluster = std::shared_ptr<OriginalDstCluster>(
-      new OriginalDstCluster(cluster, proto_config, context, worker_local_hosts, creation_status));
+      new OriginalDstCluster(cluster, proto_config, context, creation_status));
   RETURN_IF_NOT_OK(creation_status);
   auto lb = std::make_unique<OriginalDstCluster::ThreadAwareLoadBalancer>(
       std::make_shared<OriginalDstClusterHandle>(new_cluster));

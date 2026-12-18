@@ -88,7 +88,21 @@ public:
    */
   class LoadBalancer : public Upstream::LoadBalancer {
   public:
-    LoadBalancer(const OriginalDstClusterHandleSharedPtr& parent, const PrioritySet& priority_set);
+    LoadBalancer(const OriginalDstClusterHandleSharedPtr& parent, const PrioritySet& priority_set)
+        : parent_(parent), http_header_name_(parent->cluster_->httpHeaderName()),
+          metadata_key_(parent->cluster_->metadataKey()),
+          port_override_(parent->cluster_->portOverride()),
+          host_map_(parent->cluster_->getCurrentHostMap()) {
+      if (host_map_) {
+        member_update_cb_ =
+            priority_set.addMemberUpdateCb([this](const HostVector&, const HostVector&) {
+              host_map_ = parent_->cluster_->getCurrentHostMap();
+            });
+      } else {
+        auto& dispatcher = parent_->cluster_->thread_local_.dispatcher();
+        worker_cleanup_timer_ = dispatcher.createTimer([this] { sweepWorkerHosts(); });
+      }
+    }
 
     // Upstream::LoadBalancer
     HostSelectionResponse chooseHost(LoadBalancerContext* context) override;
@@ -114,7 +128,7 @@ public:
   private:
     struct WorkerHost {
       HostSharedPtr host;
-      bool touched;
+      bool touched{true};
     };
 
     void sweepWorkerHosts();
@@ -124,6 +138,7 @@ public:
     const std::optional<Http::LowerCaseString>& http_header_name_;
     const std::optional<Config::MetadataKey>& metadata_key_;
     const std::optional<uint32_t> port_override_;
+    // Null when the load balancer owns its hosts locally.
     HostMultiMapConstSharedPtr host_map_;
     Common::CallbackHandlePtr member_update_cb_;
     absl::flat_hash_map<std::string, WorkerHost> worker_hosts_;
@@ -138,7 +153,7 @@ protected:
   OriginalDstCluster(
       const envoy::config::cluster::v3::Cluster& config,
       const envoy::extensions::clusters::original_dst::v3::OriginalDstCluster& original_dst_config,
-      ClusterFactoryContext& context, bool worker_local_hosts, absl::Status& creation_status);
+      ClusterFactoryContext& context, absl::Status& creation_status);
 
 private:
   friend class OriginalDstClusterFactory;
@@ -186,7 +201,6 @@ private:
 
   Event::Dispatcher& dispatcher_;
   ThreadLocal::Instance& thread_local_;
-  const bool worker_local_hosts_;
   const std::chrono::milliseconds cleanup_interval_ms_;
   Event::TimerPtr cleanup_timer_;
 

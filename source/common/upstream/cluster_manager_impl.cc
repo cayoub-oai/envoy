@@ -1776,20 +1776,18 @@ void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::drainConnP
 
 void ClusterManagerImpl::ThreadLocalClusterManagerImpl::ClusterEntry::drainConnPools(
     DrainConnectionsHostPredicate predicate, ConnectionPool::DrainBehavior behavior) {
-  const auto drain = [&](const HostSharedPtr& host) {
-    if (predicate == nullptr || predicate(*host)) {
-      parent_.drainOrCloseConnPools(host, behavior);
+  const auto drain = [&](const HostVector& hosts) {
+    for (const auto& host : hosts) {
+      if (predicate == nullptr || predicate(*host)) {
+        parent_.drainOrCloseConnPools(host, behavior);
+      }
     }
   };
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
-    for (const auto& host : host_set->hosts()) {
-      drain(host);
-    }
+    drain(host_set->hosts());
   }
   if (lb_ != nullptr) {
-    for (const auto& host : lb_->hostsOutsidePrioritySetForDrain()) {
-      drain(host);
-    }
+    drain(lb_->hostsOutsidePrioritySetForDrain());
   }
 }
 
